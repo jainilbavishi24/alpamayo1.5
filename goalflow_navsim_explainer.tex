@@ -1,0 +1,761 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc,decorations.pathreplacing}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{parskip}
+
+% Colors
+\definecolor{nvidiagreen}{RGB}{118,185,0}
+\definecolor{myblue}{RGB}{30,100,200}
+\definecolor{myred}{RGB}{200,50,50}
+\definecolor{mygray}{RGB}{100,100,100}
+\definecolor{codebg}{RGB}{245,245,250}
+\definecolor{keywordcolor}{RGB}{0,100,180}
+
+% Boxes
+\tcbset{
+  conceptbox/.style={colback=blue!5,colframe=myblue,fonttitle=\bfseries,breakable,enhanced,arc=3pt},
+  examplebox/.style={colback=green!5,colframe=nvidiagreen,fonttitle=\bfseries,breakable,enhanced,arc=3pt},
+  warningbox/.style={colback=red!5,colframe=myred,fonttitle=\bfseries,breakable,enhanced,arc=3pt},
+  keybox/.style={colback=gray!8,colframe=mygray,fonttitle=\bfseries,breakable,enhanced,arc=3pt},
+}
+
+% Code style
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  keywordstyle=\color{keywordcolor}\bfseries,
+  stringstyle=\color{nvidiagreen},
+  commentstyle=\color{mygray}\itshape,
+  language=Python,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{gray!30},
+  numbers=left,
+  numberstyle=\tiny\color{mygray},
+  xleftmargin=2em,
+  framexleftmargin=1.5em,
+  showstringspaces=false,
+}
+
+% Header
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\textcolor{myblue}{\textbf{GoalFlow + NAVSIM Integration}}}
+\lhead{\textit{How to Build a NAVSIM Agent}}
+\cfoot{\thepage}
+
+\hypersetup{colorlinks=true,linkcolor=myblue,urlcolor=myblue}
+
+\title{
+  {\Huge\bfseries How GoalFlow Integrates with NAVSIM}\\[0.5em]
+  {\large And How to Build Your Own Planning Agent}\\[0.5em]
+  {\normalsize A Complete End-to-End Guide}\\[1em]
+  \textcolor{myblue}{\rule{\linewidth}{2pt}}
+}
+\author{Technical Reference Guide}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+%==============================================================================
+\section{What is NAVSIM?}
+%==============================================================================
+
+\subsection{The Exam Hall Analogy}
+
+Think of NAVSIM as a \textbf{driving exam}:
+\begin{itemize}
+  \item The exam hall (NAVSIM) gives your student (your model) a pre-recorded road scenario
+  \item Your student looks at the cameras, checks the speed, and answers: ``Here's where I'd drive for the next 4 seconds''
+  \item The examiner (PDM Scorer) checks: Did you crash? Go off-road? Make progress? Drive smoothly?
+  \item You get a score (PDMS: 0--100)
+\end{itemize}
+
+\begin{tcolorbox}[conceptbox, title={Key Insight: Non-Reactive}]
+NAVSIM does \textbf{not} simulate other cars reacting to you. It replays a real recorded scenario, asks ``what would you do here?'', takes your 4-second trajectory, and grades it. This makes evaluation fast and reproducible.
+\end{tcolorbox}
+
+\subsection{What NAVSIM Gives Your Agent}
+
+For each scenario, your agent receives an \texttt{AgentInput} object:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Data} & \textbf{Format} & \textbf{Description} \\
+\midrule
+8 camera images & numpy (H, W, 3) uint8 & 360\textdegree{} surround view \\
+LiDAR point cloud & numpy (6, N) float32 & x, y, z, intensity, ring, id \\
+Ego pose & numpy [x, y, heading] & Where the car is (local frame) \\
+Ego velocity & numpy [vx, vy] m/s & How fast the car moves \\
+Ego acceleration & numpy [ax, ay] m/s$^2$ & How the speed changes \\
+Driving command & int (0/1/2) & Left / Straight / Right \\
+\bottomrule
+\end{tabular}
+\caption{NAVSIM gives your agent 4 history frames of this data at 2Hz.}
+\end{table}
+
+\subsection{What Your Agent Must Return}
+
+One thing: a \texttt{Trajectory} --- an array of \textbf{8 poses} (x, y, heading) covering the next \textbf{4 seconds} at 0.5s intervals.
+
+\begin{lstlisting}[title={The output your agent produces}]
+Trajectory(
+    poses=numpy_array_of_shape_(8, 3),  # [x, y, heading]
+    trajectory_sampling=TrajectorySampling(
+        time_horizon=4.0,    # 4 seconds into the future
+        interval_length=0.5  # one pose every 0.5 seconds
+    )
+)
+\end{lstlisting}
+
+\subsection{How NAVSIM Grades You: The PDM Score}
+
+\begin{tcolorbox}[warningbox, title={PDM Score Formula}]
+\[
+  \text{PDMS} = \underbrace{\prod_{m \in \{\text{NC}, \text{DAC}\}} m}_{\text{Safety gate (must be }\approx 1)} \times
+  \underbrace{\frac{\sum_{m \in \{\text{TTC}, \text{EP}, \text{C}\}} w_m \cdot m}{\sum w_m}}_{\text{Weighted quality score}}
+\]
+\end{tcolorbox}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Code} & \textbf{Full Name} & \textbf{What it checks} \\
+\midrule
+NC & No At-fault Collisions & Did you crash? (\textbf{multiplied} --- if 0, total = 0) \\
+DAC & Drivable Area Compliance & Did you stay on the road? (\textbf{multiplied}) \\
+TTC & Time to Collision & Were you about to crash? \\
+EP & Ego Progress & Did you actually move forward? \\
+C & Comfort & Was acceleration/jerk smooth? \\
+\bottomrule
+\end{tabular}
+\caption{NC and DAC are \textbf{safety gates}: if either is 0, your total score is 0.}
+\end{table}
+
+%==============================================================================
+\section{The 5-File Pattern: How ANY Agent Integrates with NAVSIM}
+%==============================================================================
+
+Every NAVSIM agent follows the same pattern. Whether it's GoalFlow, Alpamayo, or your own model, you need exactly these files:
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  file/.style={rectangle, draw, rounded corners, minimum width=5cm, minimum height=0.8cm, font=\small\ttfamily, fill=blue!8},
+  arrow/.style={-Latex, thick},
+]
+  \node[file] (config) {my\_agent\_config.py};
+  \node[file, below=0.4cm of config] (features) {my\_agent\_features.py};
+  \node[file, below=0.4cm of features] (agent) {my\_agent.py};
+  \node[file, below=0.4cm of agent] (yaml) {my\_agent.yaml};
+  \node[file, below=0.4cm of yaml] (script) {run\_my\_agent\_eval.sh};
+
+  \node[right=0.5cm of config, font=\small, align=left] {Configuration dataclass};
+  \node[right=0.5cm of features, font=\small, align=left] {NAVSIM data $\to$ your model's format};
+  \node[right=0.5cm of agent, font=\small, align=left] {Inherits \texttt{AbstractAgent}, runs inference};
+  \node[right=0.5cm of yaml, font=\small, align=left] {Hydra config: registers your agent};
+  \node[right=0.5cm of script, font=\small, align=left] {Shell script: sets paths, runs eval};
+\end{tikzpicture}
+\caption{The 5-file pattern every NAVSIM agent follows.}
+\end{figure}
+
+\subsection{File 1: The AbstractAgent Interface}
+
+Every agent must inherit from \texttt{AbstractAgent} and implement 4 methods:
+
+\begin{lstlisting}[title={navsim/agents/abstract\_agent.py (simplified)}]
+class AbstractAgent(torch.nn.Module, ABC):
+
+    def __init__(self, trajectory_sampling):
+        self._trajectory_sampling = trajectory_sampling
+
+    @abstractmethod
+    def name(self) -> str:
+        """Return a unique name for output filenames."""
+
+    @abstractmethod
+    def get_sensor_config(self) -> SensorConfig:
+        """Tell NAVSIM which cameras/lidar you need."""
+
+    @abstractmethod
+    def initialize(self) -> None:
+        """Load model weights. Called once before evaluation."""
+
+    def compute_trajectory(self, agent_input) -> Trajectory:
+        """The main method: takes sensor data, returns trajectory."""
+        # Default: calls feature_builders then forward()
+        features = {}
+        for builder in self.get_feature_builders():
+            features.update(builder.compute_features(agent_input))
+        features = {k: v.unsqueeze(0) for k, v in features.items()}
+        with torch.no_grad():
+            predictions = self.forward(features)
+            poses = predictions["trajectory"].squeeze(0).numpy()
+        return Trajectory(poses, self._trajectory_sampling)
+\end{lstlisting}
+
+\begin{tcolorbox}[keybox, title={Two Ways to Use AbstractAgent}]
+\textbf{Option A (GoalFlow style):} Implement \texttt{forward()}, \texttt{get\_feature\_builders()}, and let the base class \texttt{compute\_trajectory()} do the plumbing.
+
+\textbf{Option B (Alpamayo style):} Override \texttt{compute\_trajectory()} directly. Needed when your model has non-standard data flow (e.g., tokenization that requires the model's own tokenizer).
+\end{tcolorbox}
+
+\subsection{File 2: SensorConfig --- What Data You Need}
+
+\begin{lstlisting}[title={Telling NAVSIM which sensors to load}]
+def get_sensor_config(self) -> SensorConfig:
+    # GoalFlow: all 8 cameras + LiDAR, current frame only
+    return SensorConfig.build_all_sensors(include=[3])
+    # [3] means: only load frame at iteration index 3 (= current)
+
+    # Or specify individually:
+    return SensorConfig(
+        cam_f0=[3],      # front camera, current frame
+        cam_l0=[3],      # left camera
+        cam_r0=[3],      # right camera
+        cam_b0=False,    # skip rear camera
+        cam_l1=False, cam_l2=False, cam_r1=False, cam_r2=False,
+        lidar_pc=[3],    # LiDAR, current frame
+    )
+\end{lstlisting}
+
+\textbf{Available cameras:} \texttt{cam\_f0} (front), \texttt{cam\_l0} (left-front), \texttt{cam\_l1} (left-side), \texttt{cam\_l2} (left-rear), \texttt{cam\_r0} (right-front), \texttt{cam\_r1} (right-side), \texttt{cam\_r2} (right-rear), \texttt{cam\_b0} (rear).
+
+\subsection{File 3: Feature Builder --- Converting NAVSIM Data}
+
+The feature builder takes raw \texttt{AgentInput} and produces tensors your model expects:
+
+\begin{lstlisting}[title={Feature builder pattern}]
+class MyFeatureBuilder(AbstractFeatureBuilder):
+    def get_unique_name(self):
+        return "my_features"
+
+    def compute_features(self, agent_input) -> dict:
+        # Access camera images (attribute access, NOT dict!)
+        cameras = agent_input.cameras[-1]  # latest frame
+        front_img = cameras.cam_f0.image   # numpy (H,W,3) uint8
+
+        # Access ego status (plain numpy arrays, NOT named objects!)
+        ego = agent_input.ego_statuses[-1]
+        x, y, heading = ego.ego_pose       # numpy float32 [3]
+        vx, vy = ego.ego_velocity          # numpy float32 [2]
+
+        # Access LiDAR
+        lidar = agent_input.lidars[-1].lidar_pc  # (6, N) float32
+
+        # Process and return as tensor dict
+        return {"my_feature": my_processed_tensor}
+\end{lstlisting}
+
+\subsection{File 4: Hydra YAML --- Registering Your Agent}
+
+\begin{lstlisting}[language={}, title={config/common/agent/my\_agent.yaml}]
+_target_: navsim.agents.my_agent.my_agent.MyAgent
+_convert_: 'all'
+
+trajectory_sampling:
+    _target_: nuplan...TrajectorySampling
+    time_horizon: 4
+    interval_length: 0.5
+config:
+    _target_: navsim.agents.my_agent.my_config.MyConfig
+    param1: value1
+checkpoint_path: null
+lr: 1e-4
+\end{lstlisting}
+
+%==============================================================================
+\section{GoalFlow: Architecture Deep Dive}
+%==============================================================================
+
+\subsection{The Three-Module Design}
+
+GoalFlow's key insight: \textit{``If we first pick a good destination, the trajectory is much more likely to be safe.''}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  module/.style={rectangle, draw, rounded corners, minimum width=3.5cm, minimum height=1.2cm, font=\small, align=center},
+  data/.style={rectangle, rounded corners, minimum width=2.5cm, minimum height=0.6cm, font=\footnotesize, fill=blue!10},
+  arrow/.style={-Latex, thick},
+]
+  % Modules
+  \node[module, fill=blue!15] (m1) {Module 1\\Perception\\(V99 Backbone)};
+  \node[module, fill=orange!15, right=1.5cm of m1] (m2) {Module 2\\Goal Point\\Constructor};
+  \node[module, fill=green!15, right=1.5cm of m2] (m3) {Module 3\\Flow Matching\\Trajectory Decoder};
+
+  % Inputs
+  \node[data, above=0.8cm of m1] (cam) {3 Cameras (3,512,2048)};
+  \node[data, below=0.8cm of m1] (lid) {LiDAR BEV (2,256,256)};
+
+  % Intermediate
+  \node[data, above=0.5cm of m2] (bev) {BEV Feature (512,8,8)};
+  \node[data, above=0.5cm of m3] (goal) {Goal Point $g^*$ (x,y)};
+
+  % Output
+  \node[data, right=1cm of m3] (out) {Trajectory (8,3)};
+  \node[data, below=0.8cm of m3] (scorer) {Trajectory Scorer};
+
+  % Arrows
+  \draw[arrow] (cam) -- (m1);
+  \draw[arrow] (lid) -- (m1);
+  \draw[arrow] (m1) -- (m2) node[midway, above, font=\scriptsize] {$F_\text{bev}$};
+  \draw[arrow] (m2) -- (m3) node[midway, above, font=\scriptsize] {$g^*$};
+  \draw[arrow] (m3) -- (out);
+  \draw[arrow, dashed] (m3) -- (scorer);
+  \draw[arrow, dashed] (scorer) -| (out);
+\end{tikzpicture}
+\caption{GoalFlow's three-module architecture.}
+\end{figure}
+
+%------------------------------------------------------------------------------
+\subsection{Module 1: Perception (V99 Backbone)}
+
+\textbf{Input:} 3 camera images stitched into one panorama + LiDAR BEV histogram
+
+\textbf{Camera Processing:}
+\begin{enumerate}
+  \item Take left (\texttt{cam\_l0}), front (\texttt{cam\_f0}), right (\texttt{cam\_r0}) cameras
+  \item Crop each to 4:1 aspect ratio
+  \item Stitch horizontally: $1024 \times 2432 \times 3$
+  \item Resize to $512 \times 2048$, convert to tensor: $(3, 512, 2048)$
+\end{enumerate}
+
+\textbf{LiDAR Processing:}
+\begin{enumerate}
+  \item Project 3D points to 2D bird's-eye view
+  \item Create occupancy histogram on $256 \times 256$ grid ($\pm$32m range, 4 px/m)
+  \item Split by height: ground ($z \leq 0.2$m) and above-ground
+  \item Normalize: count / 5, capped at 1.0
+  \item Output: $(2, 256, 256)$
+\end{enumerate}
+
+\textbf{Backbone:}
+\begin{itemize}
+  \item VoVNet-99 (V99) with Feature Pyramid Network for camera
+  \item ResNet-34 for LiDAR
+  \item Transformer cross-attention fusion across 4 scales
+  \item Output: BEV feature map $(B, 512, 8, 8)$
+\end{itemize}
+
+%------------------------------------------------------------------------------
+\subsection{Module 2: Goal Point Construction}
+
+This is GoalFlow's most novel contribution.
+
+\begin{tcolorbox}[examplebox, title={Goal Point Scoring}]
+\textbf{Step 1:} Pre-define 8192 candidate destination points (clustered from training data).
+
+\textbf{Step 2:} Score each candidate on two dimensions:
+\begin{itemize}
+  \item $\hat{\delta}^{\text{dis}}_i$: How close to where the car \textit{should} end up? (progress)
+  \item $\hat{\delta}^{\text{dac}}_i$: Is this point on a drivable road? (safety)
+\end{itemize}
+
+\textbf{Step 3:} Combined score:
+\[
+  \hat{\delta}^{\text{final}}_i = \hat{\delta}^{\text{dis}}_i \times \hat{\delta}^{\text{dac}}_i
+\]
+
+\textbf{Step 4:} Select best: $g^* = \arg\max_i \hat{\delta}^{\text{final}}_i$
+\end{tcolorbox}
+
+By scoring on \textbf{both} distance (progress) AND drivable area (safety), GoalFlow automatically prefers destinations that are far enough to show progress \textit{and} on the actual road. This gives GoalFlow its SDAC score of 98.3 (5.5 points better than any competitor).
+
+%------------------------------------------------------------------------------
+\subsection{Module 3: Trajectory Generation via Flow Matching}
+
+Given the BEV feature and goal point $g^*$, generate multiple trajectory candidates.
+
+\subsubsection{What is Flow Matching?}
+
+Flow matching learns to transport noise to data along straight interpolation paths:
+\[
+  x_t = (1 - t) \cdot x_0 + t \cdot x_1, \quad t \in [0, 1]
+\]
+where $x_0 \sim \mathcal{N}(0, \sigma^2 I)$ is noise and $x_1$ is the target trajectory.
+
+A network $v_\theta$ predicts the velocity $x_1 - x_0$ at each point. At inference, integrate with Euler steps over 100 timesteps.
+
+\subsubsection{GoalFlow's Denoising Architecture}
+
+\begin{enumerate}
+  \item \textbf{Trajectory encoding:} noisy trajectory $(B, 12, 3)$ $\to$ Linear $\to$ $(B, 12, 256)$
+  \item \textbf{Feature concatenation:} [scene features, trajectory tokens] $\to$ $(B, 13\text{--}14, 256)$
+  \item \textbf{Timestep embedding:} sinusoidal encoding of diffusion step $t$
+  \item \textbf{8 self-attention layers} with Rotary Position Embedding
+  \item \textbf{Output MLP:} $(B, 12, 256)$ $\to$ $(B, 12, 3)$ --- predicted velocity field
+\end{enumerate}
+
+\subsubsection{Trajectory Selection}
+
+GoalFlow generates 128 candidate trajectories per scene. The final trajectory is selected as the one whose endpoint is \textbf{nearest to the goal point} $g^*$.
+
+%==============================================================================
+\section{GoalFlow's Data Flow: Complete Walkthrough}
+%==============================================================================
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  flowstep/.style={rectangle, draw, rounded corners, minimum width=6cm, minimum height=0.7cm, font=\small, align=center, fill=blue!5},
+  shapeinfo/.style={font=\scriptsize\ttfamily, mygray},
+  arrow/.style={-Latex, thick},
+]
+  \node[flowstep] (s1) {Raw sensors from NAVSIM};
+  \node[step, below=0.3cm of s1] (s2) {Feature Builder: crop, stitch, histogram};
+  \node[step, below=0.3cm of s2] (s3) {V99 Backbone: camera + LiDAR fusion};
+  \node[step, below=0.3cm of s3] (s4) {Transformer Decoder: BEV $\to$ queries};
+  \node[step, below=0.3cm of s4] (s5) {Perception heads: agents + BEV map};
+  \node[step, below=0.3cm of s5] (s6) {Goal point scoring (8192 candidates)};
+  \node[step, below=0.3cm of s6] (s7) {Flow matching: 128 trajectories $\times$ 100 steps};
+  \node[step, below=0.3cm of s7] (s8) {Select best trajectory (nearest to goal)};
+  \node[step, below=0.3cm of s8] (s9) {Return Trajectory(poses=(8,3))};
+
+  \foreach \a/\b in {s1/s2, s2/s3, s3/s4, s4/s5, s5/s6, s6/s7, s7/s8, s8/s9}
+    \draw[arrow] (\a) -- (\b);
+
+  \node[shapeinfo, right=0.3cm of s1] {cameras: (H,W,3), lidar: (6,N)};
+  \node[shapeinfo, right=0.3cm of s2] {cam: (3,512,2048), lidar: (2,256,256)};
+  \node[shapeinfo, right=0.3cm of s3] {bev\_feature: (B,512,8,8)};
+  \node[shapeinfo, right=0.3cm of s4] {queries: (B,30,256)};
+  \node[shapeinfo, right=0.3cm of s5] {agents: (B,30,5), bev: (B,7,128,256)};
+  \node[shapeinfo, right=0.3cm of s6] {$g^*$: (B,2) --- best goal point};
+  \node[shapeinfo, right=0.3cm of s7] {candidates: (B,128,8,3)};
+  \node[shapeinfo, right=0.3cm of s8] {best: (B,8,3)};
+\end{tikzpicture}
+\caption{Complete data flow through GoalFlow, from raw sensors to output trajectory.}
+\end{figure}
+
+%==============================================================================
+\section{How GoalFlow Accesses NAVSIM Data (Exact Code)}
+%==============================================================================
+
+This section shows exactly how GoalFlow reads data from NAVSIM's \texttt{AgentInput}. These patterns apply to \textbf{any} agent you build.
+
+\subsection{Accessing Camera Images}
+
+\begin{lstlisting}[title={GoalFlow's camera extraction (goalflow\_features.py)}]
+# agent_input.cameras is a List[Cameras], one per history frame
+# cameras[-1] is the LATEST (current) frame
+cameras = agent_input.cameras[-1]
+
+# Each camera is accessed by NAME (attribute), NOT index
+# .image is a numpy uint8 array (H, W, 3)
+l0 = cameras.cam_l0.image[28:-28, 416:-416]  # crop edges
+f0 = cameras.cam_f0.image[28:-28]             # crop top/bottom
+r0 = cameras.cam_r0.image[28:-28, 416:-416]
+
+# Stitch into one panorama
+stitched = np.concatenate([l0, f0, r0], axis=1)
+# Resize to (2048, 512)
+resized = cv2.resize(stitched, (2048, 512))
+# Convert to CHW tensor
+tensor = transforms.ToTensor()(resized)  # (3, 512, 2048), float32 [0,1]
+\end{lstlisting}
+
+\subsection{Accessing Ego Status}
+
+\begin{lstlisting}[title={GoalFlow's ego status extraction}]
+# ego_statuses is a List[EgoStatus], one per history frame
+ego = agent_input.ego_statuses[-1]  # current frame
+
+# ALL fields are PLAIN NUMPY ARRAYS (not named objects!)
+ego.ego_pose          # np.float32 [x, y, heading]
+ego.ego_velocity      # np.float32 [vx, vy]
+ego.ego_acceleration  # np.float32 [ax, ay]
+ego.driving_command   # np.int [cmd]
+
+# Access individual values:
+x = ego.ego_pose[0]
+y = ego.ego_pose[1]
+heading = ego.ego_pose[2]
+cmd = int(ego.driving_command)  # 0=left, 1=straight, 2=right
+
+# GoalFlow builds a status vector:
+status = np.concatenate([
+    np.eye(4)[cmd],      # one-hot driving command (4D)
+    ego.ego_velocity,    # [vx, vy] (2D)
+    ego.ego_acceleration # [ax, ay] (2D)
+])  # shape: (8,)
+\end{lstlisting}
+
+\subsection{Accessing LiDAR}
+
+\begin{lstlisting}[title={GoalFlow's LiDAR processing}]
+# LiDAR point cloud: (6, N) where N = number of points
+# Rows: [x, y, z, intensity, ring, lidar_id]
+lidar_pc = agent_input.lidars[-1].lidar_pc
+
+# Extract XYZ positions
+xyz = lidar_pc[:3].T  # (N, 3)
+
+# Filter by height and create BEV histogram
+# Grid: -32m to +32m, 256x256 pixels (4 px/meter)
+hist, _ = np.histogramdd(xyz[:, :2], bins=[256, 256],
+                          range=[[-32, 32], [-32, 32]])
+\end{lstlisting}
+
+%==============================================================================
+\section{Training GoalFlow}
+%==============================================================================
+
+\subsection{Multi-Stage Training Pipeline}
+
+GoalFlow trains in stages, each building on the previous:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{clll}
+\toprule
+\textbf{Stage} & \textbf{What trains} & \textbf{What's frozen} & \textbf{Loss} \\
+\midrule
+1 & V99 backbone + detection heads & --- & Agent detection + BEV semantic \\
+2 & Flow matching trajectory decoder & Backbone, detection & L1 trajectory loss \\
+3 & Goal point scoring MLPs & Everything else & IM loss + DAC loss \\
+\bottomrule
+\end{tabular}
+\caption{GoalFlow's three training stages.}
+\end{table}
+
+\subsection{Loss Functions}
+
+\textbf{Trajectory loss:}
+\[
+  \mathcal{L}_{\text{traj}} = \frac{1}{T} \sum_{t=1}^{T} \left| \hat{p}_t - p_t^{\text{GT}} \right|
+\]
+
+\textbf{Agent detection loss:} Hungarian-matched L1 on bounding boxes + BCE on classification
+
+\textbf{BEV semantic loss:} Cross-entropy on 7-class segmentation map
+
+\textbf{Goal point imitation loss:} Softmax cross-entropy between predicted scores and distance-based labels
+
+\textbf{Goal point DAC loss:} Binary cross-entropy on ``is this point on drivable area?''
+
+\subsection{Training Commands}
+
+\begin{lstlisting}[language=bash, title={Shell scripts for training}]
+# Stage 1: Train perception
+python run_training.py agent=goalflow_agent_traj \
+    agent.config.only_perception=True
+
+# Stage 2: Train trajectory decoder (freeze perception)
+python run_training.py agent=goalflow_agent_traj \
+    agent.config.freeze_perception=True \
+    agent.config.training=True
+
+# Stage 3: Train goal point scoring
+python run_training.py agent=goalflow_agent_navi \
+    agent.config.freeze_perception=True
+\end{lstlisting}
+
+%==============================================================================
+\section{Evaluation Pipeline}
+%==============================================================================
+
+\subsection{Two Prerequisites}
+
+Before running evaluation, you need:
+\begin{enumerate}
+  \item \textbf{Metric cache:} Pre-computed ground truth data (other vehicles, maps, etc.) for all test scenarios. Generated once with \texttt{run\_metric\_caching.py}.
+  \item \textbf{OpenScene dataset:} The actual sensor data (camera images, LiDAR, ego poses).
+\end{enumerate}
+
+\subsection{Evaluation Loop}
+
+\begin{lstlisting}[title={run\_pdm\_score.py simplified}]
+# 1. Load agent and initialize (loads model weights)
+agent = instantiate(cfg.agent)  # Hydra creates your agent
+agent.initialize()              # Loads checkpoint
+
+# 2. For each test scenario:
+for token in test_tokens:
+    # Load NAVSIM data
+    agent_input = scene_loader.get_agent_input(token)
+    metric_cache = metric_cache_loader.get(token)
+
+    # Run your agent
+    trajectory = agent.compute_trajectory(agent_input)
+
+    # Score the trajectory
+    pdm_result = pdm_score(metric_cache, trajectory, ...)
+
+# 3. Aggregate and save results to CSV
+\end{lstlisting}
+
+\subsection{Environment Variables}
+
+\begin{lstlisting}[language=bash, title={Required environment variables}]
+export OPENSCENE_DATA_ROOT=/path/to/dataset
+export NUPLAN_MAPS_ROOT=/path/to/dataset/maps
+export NAVSIM_DEVKIT_ROOT=/path/to/navsim_workspace
+export NAVSIM_EXP_ROOT=/path/to/experiments
+\end{lstlisting}
+
+\subsection{Running Evaluation}
+
+\begin{lstlisting}[language=bash, title={Evaluation command}]
+python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py \
+    agent=my_agent \
+    train_test_split=navtest \
+    worker=sequential \
+    experiment_name=my_evaluation
+\end{lstlisting}
+
+%==============================================================================
+\section{GoalFlow's Results}
+%==============================================================================
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Method} & \textbf{NC$\uparrow$} & \textbf{DAC$\uparrow$} & \textbf{TTC$\uparrow$} & \textbf{C$\uparrow$} & \textbf{EP$\uparrow$} & \textbf{PDMS$\uparrow$} \\
+\midrule
+Constant Velocity & 68.0 & 57.8 & 50.0 & 100 & 19.4 & 20.6 \\
+Ego Status MLP & 93.0 & 77.3 & 83.6 & 100 & 62.8 & 65.6 \\
+TransFuser & 97.7 & 92.8 & 92.8 & 100 & 79.2 & 84.0 \\
+\textbf{GoalFlow} & \textbf{98.4} & \textbf{98.3} & \textbf{94.6} & 100 & \textbf{85.0} & \textbf{90.3} \\
+\textit{Human} & \textit{100} & \textit{100} & \textit{100} & \textit{99.9} & \textit{87.5} & \textit{94.8} \\
+\bottomrule
+\end{tabular}
+\caption{GoalFlow's DAC of 98.3 shows the dramatic improvement from goal-point guidance.}
+\end{table}
+
+%==============================================================================
+\section{Building Your Own Agent: Step-by-Step Template}
+%==============================================================================
+
+\subsection{Minimal Working Agent (Straight Line)}
+
+Here's the simplest possible agent that returns a straight-line trajectory:
+
+\begin{lstlisting}[title={The simplest NAVSIM agent (useful for testing)}]
+class StraightLineAgent(AbstractAgent):
+    def name(self): return "straight_line"
+
+    def get_sensor_config(self):
+        return SensorConfig.build_no_sensors()  # don't need any
+
+    def initialize(self): pass  # nothing to load
+
+    def compute_trajectory(self, agent_input):
+        # Get current speed
+        vx = agent_input.ego_statuses[-1].ego_velocity[0]
+        # Generate straight-line trajectory
+        poses = np.zeros((8, 3), dtype=np.float32)
+        for i in range(8):
+            t = (i + 1) * 0.5  # 0.5s, 1.0s, ..., 4.0s
+            poses[i, 0] = vx * t  # x = velocity * time
+            # y = 0, heading = 0 (straight ahead)
+        return Trajectory(poses, self._trajectory_sampling)
+\end{lstlisting}
+
+\subsection{Integrating a Real Model (Alpamayo Example)}
+
+The key challenges when integrating a real model:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Challenge} & \textbf{NAVSIM gives} & \textbf{Your model needs} \\
+\midrule
+Camera format & uint8 numpy (H,W,3) & Preprocessed tensor \\
+Ego history rate & 4 frames at 2Hz & 16 frames at 10Hz (Alpamayo) \\
+Trajectory length & 8 poses, 4 seconds & 64 waypoints, 6.4s (Alpamayo) \\
+Coordinate frame & Local (ego = origin) & Must match model's training \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Solution pattern:}
+\begin{enumerate}
+  \item \textbf{Camera bridge:} Extract images $\to$ resize/normalize $\to$ model's expected format
+  \item \textbf{Temporal bridge:} Interpolate 2Hz $\to$ 10Hz using CubicSpline (position) + SLERP (rotation)
+  \item \textbf{Output bridge:} Subsample model's output to NAVSIM's 8 poses at 2Hz
+\end{enumerate}
+
+%==============================================================================
+\section{Key Gotchas and Common Mistakes}
+%==============================================================================
+
+\begin{tcolorbox}[warningbox, title={Mistakes That Will Waste Your Time}]
+
+\textbf{1. Camera images are NOT float32:}\\
+The type hint says \texttt{np.float32} but \texttt{Image.open()} returns \texttt{uint8}. Always convert: \texttt{img.astype(np.float32) / 255.0}
+
+\textbf{2. Ego pose is a plain numpy array:}\\
+\texttt{ego.ego\_pose.x} does NOT work. Use \texttt{ego.ego\_pose[0]} for x, \texttt{[1]} for y, \texttt{[2]} for heading.
+
+\textbf{3. driving\_command may be an array:}\\
+Use \texttt{int(ego.driving\_command)} carefully --- if it's a multi-element array, use \texttt{int(ego.driving\_command[0])}.
+
+\textbf{4. Trajectory must be exactly (8, 3):}\\
+The \texttt{\_\_post\_init\_\_} assertion will crash if you return wrong shapes. Always verify before returning.
+
+\textbf{5. Multi-worker loads model N times:}\\
+Using \texttt{worker=single\_machine\_thread\_pool} spawns threads, each calling \texttt{initialize()}.
+For large models ($>$20GB), use \texttt{worker=sequential} to load only once.
+
+\textbf{6. Metric cache version mismatch:}\\
+If you get \texttt{AttributeError: MetricCache has no attribute X}, the cache was generated with a different NAVSIM version. Regenerate with \texttt{run\_metric\_caching.py}.
+\end{tcolorbox}
+
+%==============================================================================
+\section{Summary: The Complete Picture}
+%==============================================================================
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  box/.style={rectangle, draw, rounded corners, minimum width=4cm, minimum height=1cm, font=\small, align=center},
+  arrow/.style={-Latex, very thick},
+]
+  \node[box, fill=blue!10] (data) {OpenScene Dataset\\(cameras + LiDAR + ego)};
+  \node[box, fill=orange!10, below=0.8cm of data] (agent) {Your Agent\\(inherits AbstractAgent)};
+  \node[box, fill=green!10, below=0.8cm of agent] (traj) {Trajectory\\8 poses $\times$ (x, y, heading)};
+  \node[box, fill=red!10, below=0.8cm of traj] (score) {PDM Scorer\\PDMS = 0--100};
+
+  \draw[arrow] (data) -- (agent) node[midway, right, font=\small] {AgentInput};
+  \draw[arrow] (agent) -- (traj) node[midway, right, font=\small] {compute\_trajectory()};
+  \draw[arrow] (traj) -- (score) node[midway, right, font=\small] {+ metric cache};
+
+  % Side annotation
+  \node[right=2cm of agent, font=\small, align=left, text width=5cm] {
+    \textbf{GoalFlow:} V99 backbone $\to$ goal points $\to$ flow matching $\to$ 128 samples $\to$ select best\\[0.5em]
+    \textbf{Alpamayo:} Qwen3-VL $\to$ CoC reasoning $\to$ diffusion expert $\to$ 6 samples $\to$ select best\\[0.5em]
+    \textbf{Your model:} \textit{anything} $\to$ 8 poses
+  };
+\end{tikzpicture}
+\caption{Any model that takes sensors and outputs 8 poses can be a NAVSIM agent.}
+\end{figure}
+
+\vspace{1em}
+
+\begin{tcolorbox}[conceptbox, title={The One Rule}]
+Your agent receives sensor data. It returns 8 poses covering 4 seconds. Everything in between --- the architecture, the reasoning, the diffusion steps --- is up to you. NAVSIM doesn't care \textit{how} you generate the trajectory, only \textit{how good} it is.
+\end{tcolorbox}
+
+\end{document}
